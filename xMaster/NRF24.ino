@@ -53,6 +53,7 @@ static uint16_t buildButtonMask(const InputState &input) {
 
 // ----- Transmit Master Packets -----
 void masterTransmit() {
+  // Framed send with seq + payload + crc16 and basic ACK+retry handling
   radio.stopListening();
   radio.flush_tx();
 
@@ -66,14 +67,94 @@ void masterTransmit() {
   masterPkt1.R2 = localInput.trigger ? 1 : 0;
   masterPkt1.Buttons = buildButtonMask(localInput);
 
-  // Build and send Packet 1
-  if (radio.write(&masterPkt1, sizeof(masterPkt1))) {
-    txSuccessCount++;
-  } else {
+  // Build framed buffer: [seq:1][payload][crc_lo][crc_hi]
+  static uint8_t seq = 1;
+  const uint8_t payloadSize = sizeof(masterPkt1);
+  const uint8_t frameSize = 1 + payloadSize + 2;
+  uint8_t frame[1 + sizeof(masterPkt1) + 2];
+  frame[0] = seq;
+  memcpy(frame + 1, &masterPkt1, payloadSize);
+
+  // CRC16/CCITT-FALSE implementation
+  auto crc16 = [&](const uint8_t *data, size_t len)->uint16_t{
+    uint16_t crc = 0xFFFF;
+    for (size_t i = 0; i < len; ++i){
+      crc ^= (uint16_t)data[i] << 8;
+      for (uint8_t j = 0; j < 8; ++j){
+        if (crc & 0x8000) crc = (crc << 1) ^ 0x1021;
+        else crc <<= 1;
+      }
+    }
+    return crc;
+  };
+
+  uint16_t c = crc16(frame, 1 + payloadSize);
+  frame[1 + payloadSize] = (uint8_t)(c & 0xFF);
+  frame[1 + payloadSize + 1] = (uint8_t)((c >> 8) & 0xFF);
+
+  const uint8_t MAX_RETRIES = 3;
+  const uint16_t ACK_TIMEOUT_MS = 30;
+  bool sentOk = false;
+
+  for (uint8_t attempt = 0; attempt <= MAX_RETRIES; ++attempt){
+    if (radio.write(frame, frameSize)){
+      // Wait for ACK from slave
+      radio.startListening();
+      uint32_t t0 = millis();
+      bool gotAck = false;
+      while (millis() - t0 < ACK_TIMEOUT_MS){
+        if (radio.available()){
+          uint8_t pl = radio.getDynamicPayloadSize();
+          if (pl >= 6){
+            uint8_t ackBuf[6];
+            radio.read(ackBuf, 6);
+            // verify ack crc
+            uint16_t rxCrc = (uint16_t)ackBuf[4] | ((uint16_t)ackBuf[5] << 8);
+            // compute crc over first 4 bytes
+            uint16_t calc = crc16(ackBuf, 4);
+            if (calc == rxCrc){
+              uint8_t ackSeq = ackBuf[0];
+              uint8_t rxX = ackBuf[1];
+              uint8_t rxY = ackBuf[2];
+              uint8_t status = ackBuf[3];
+              lastAckSeq = ackSeq;
+              lastAckStatus = status;
+              if (ackSeq == seq && status == 0){
+                txSuccessCount++;
+                gotAck = true; sentOk = true; break;
+              } else {
+                txAckFailures++;
+                gotAck = true; break; // NACK or seq mismatch
+              }
+            } else {
+              // corrupt ACK
+              txAckFailures++;
+              gotAck = true; break;
+            }
+          } else {
+            radio.flush_rx();
+          }
+        }
+      }
+      if (gotAck) break; // stop retrying
+    } else {
+      // radio.write failed
+      txFailureCount++;
+    }
+    // Retry logic
+    txRetriesCount++;
+    // small backoff
+    delay(5 + attempt * 5);
+    radio.stopListening();
+  }
+
+  if (!sentOk){
+    // final failure
     txFailureCount++;
   }
 
-  radio.startListening();
+  // advance seq (non-zero)
+  seq = (seq == 255) ? 1 : (seq + 1);
 }
 
 // ----- Receive Slave Packets -----
