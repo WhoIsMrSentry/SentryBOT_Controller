@@ -41,6 +41,12 @@ extern volatile uint16_t txSuccessCount; // Successful transmissions
 extern volatile uint16_t txFailureCount; // Failed transmissions
 extern volatile uint16_t rxCount;        // Received packets
 
+// Reliability/ACK statistics (Master side)
+extern volatile uint16_t txRetriesCount; // Number of retries performed
+extern volatile uint16_t txAckFailures;  // Number of ACK failures (NACK/timeout)
+extern volatile uint8_t  lastAckSeq;     // Last ACK sequence received
+extern volatile uint8_t  lastAckStatus;  // Last ACK status (0=OK,1=CRC/ERR)
+
 // Used by: NRF task ↔ Logger task (data exchange)
 extern MasterPacket1 masterPkt1; // Outgoing control data
 extern SlavePacket2 slavePkt2;   // Incoming status data
